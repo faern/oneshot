@@ -126,6 +126,31 @@ fn poll_then_drop_receiver_during_send() {
     })
 }
 
+// Make sure the receiver can be dropped while the sender is being dropped in parallel
+#[cfg(feature = "async")]
+#[test]
+fn poll_then_drop_receiver_during_sender_drop() {
+    loom::model(|| {
+        let (sender, mut receiver) = oneshot::async_channel::<u128>();
+
+        let (waker, _waker_handle) = helpers::waker::waker();
+        let mut context = task::Context::from_waker(&waker);
+
+        // Put the channel into the receiving state
+        assert_eq!(Pin::new(&mut receiver).poll(&mut context), Poll::Pending);
+
+        // Spawn a separate thread that drops the sender in parallel
+        let t = thread::spawn(move || {
+            drop(sender);
+        });
+
+        // Drop the receiver. Loom will make sure all thread interleavings with sender drop are tested
+        drop(receiver);
+
+        t.join().unwrap();
+    })
+}
+
 #[cfg(feature = "async")]
 #[test]
 fn poll_then_send() {

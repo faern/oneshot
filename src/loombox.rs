@@ -1,5 +1,25 @@
 use core::{borrow, fmt, hash, mem, ptr};
 use loom::alloc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+std::thread_local! {
+    static LIVE_ALLOCS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn assert_live<T>(ptr: *const T) {
+    let addr = ptr as usize;
+    LIVE_ALLOCS.with(|map| {
+        let live = map
+            .borrow()
+            .iter()
+            .any(|(&start, &size)| addr >= start && addr < start + size);
+        assert!(
+            live,
+            "use-after-free: accessed deallocated Box memory at {addr:#x}"
+        );
+    });
+}
 
 pub struct Box<T: ?Sized> {
     ptr: *mut T,
@@ -11,6 +31,10 @@ impl<T> Box<T> {
         let ptr = unsafe { alloc::alloc(layout) } as *mut T;
         assert!(!ptr.is_null(), "allocation failed");
         unsafe { ptr::write(ptr, value) };
+        LIVE_ALLOCS.with(|map| {
+            let prev = map.borrow_mut().insert(ptr as usize, layout.size().max(1));
+            assert!(prev.is_none(), "duplicate live Box address");
+        });
         Self { ptr }
     }
 }
@@ -38,6 +62,11 @@ impl<T: ?Sized> Box<T> {
 impl<T: ?Sized> Drop for Box<T> {
     fn drop(&mut self) {
         unsafe {
+            let addr = self.ptr as *const () as usize;
+            LIVE_ALLOCS.with(|map| {
+                let removed = map.borrow_mut().remove(&addr);
+                assert!(removed.is_some(), "double-free of Box at {addr:#x}");
+            });
             let size = mem::size_of_val(&*self.ptr);
             let align = mem::align_of_val(&*self.ptr);
             let layout = alloc::Layout::from_size_align(size, align).unwrap();

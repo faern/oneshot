@@ -130,6 +130,8 @@
 
 #[cfg(not(oneshot_loom))]
 extern crate alloc;
+#[cfg(all(oneshot_loom, not(feature = "std")))]
+extern crate std;
 
 use core::ptr::NonNull;
 
