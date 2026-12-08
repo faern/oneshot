@@ -53,6 +53,8 @@ impl<T> Channel<T> {
     /// Returns a shared reference to the atomic state
     #[inline(always)]
     pub fn state(&self) -> &AtomicU8 {
+        #[cfg(oneshot_loom)]
+        crate::loombox::assert_live(self);
         &self.state
     }
 
@@ -284,5 +286,16 @@ impl<T> Channel<T> {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(oneshot_loom)]
+impl<T> Drop for Channel<T> {
+    fn drop(&mut self) {
+        // Assert exclusive causal ownership of the channel's cells on deallocation so loom
+        // catches any use-after-free where the other endpoint still accesses them without a
+        // happens-before edge.
+        self.message.with_mut(|_| {});
+        self.waker.with_mut(|_| {});
     }
 }

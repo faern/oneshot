@@ -369,13 +369,16 @@ impl<T> Receiver<T> {
             loop {
                 thread::park();
 
-                // ORDERING: The callee has already synchronized with any message write
-                match channel.state().load(Relaxed) {
+                // ORDERING: Acquire synchronizes with the sender's final Release store of
+                // MESSAGE or DISCONNECTED after taking the waker, so both the message write
+                // and the sender's waker read happen-before any subsequent take_message() or
+                // channel deallocation.
+                match channel.state().load(Acquire) {
                     MESSAGE => {
                         // ORDERING: the sender has been dropped, so this update only
                         // needs to be visible to us
                         channel.state().store(DISCONNECTED, Relaxed);
-                        // SAFETY: The MESSAGE state + acquire ordering in callee
+                        // SAFETY: The MESSAGE state + acquire ordering above
                         // guarantees initialized message
                         break Ok(unsafe { channel.take_message() });
                     }
@@ -828,71 +831,82 @@ impl<T> Drop for AsyncReceiver<T> {
         // left deallocating the channel allocation to us.
         let channel = unsafe { self.channel_ptr.as_ref() };
 
+        // Read the current state without unconditionally writing DISCONNECTED. If the sender is
+        // in UNPARKING, overwriting it with DISCONNECTED would prevent us from distinguishing our
+        // own write from Sender::drop's final DISCONNECTED write.
+        let mut state = channel.state().load(Relaxed);
+
         // If this receiver was previously polled, but was not polled to completion, then the
         // channel is in the RECEIVING state and with a waker written. We must tell the sender
         // we are no longer receiving, and then drop the waker. We must first move away from
-        // the RECEIVING state in order to not race with the sender around taking the waker.
-        if channel.state().load(Relaxed) == RECEIVING
-            && channel
+        // the RECEIVING state in order to not race with the sender around taking the waker,
+        // and move to EMPTY (not DISCONNECTED) so the sender cannot free the channel while we
+        // are dropping the waker.
+        if state == RECEIVING {
+            match channel
                 .state()
                 .compare_exchange(RECEIVING, EMPTY, Relaxed, Relaxed)
-                .is_ok()
-        {
-            // SAFETY: The RECEIVING state guarantees we have written a waker.
-            unsafe { channel.drop_waker() };
+            {
+                Ok(_) => {
+                    // SAFETY: The RECEIVING state guarantees we have written a waker, and
+                    // transitioning back to EMPTY guarantees the sender will not access it.
+                    unsafe { channel.drop_waker() };
+                    state = EMPTY;
+                }
+                Err(actual) => {
+                    state = actual;
+                }
+            }
         }
 
-        // Set the channel state to disconnected and read what state the channel was in
-        // ORDERING: Release is required so that in the states where the sender becomes responsible
-        // for deallocating the channel, they can synchronize with this final state swap store from
-        // us. Acquire is required by most branches to synchronize with writes in the sender.
-        // See each branch for details.
-        match channel.state().swap(DISCONNECTED, AcqRel) {
-            // The sender has not sent anything, nor is it dropped. The sender is responsible for
-            // deallocating the channel.
-            EMPTY => (),
+        if state == EMPTY {
+            // Set the channel state to disconnected if the sender has not yet acted.
+            // ORDERING: Release is required so that if the sender observes DISCONNECTED and
+            // deallocates the channel, our drop_waker() above (and any prior receiver accesses)
+            // happen-before the sender's deallocation. On failure, the acquire fence below
+            // synchronizes with the sender's final state write.
+            match channel
+                .state()
+                .compare_exchange(EMPTY, DISCONNECTED, Release, Relaxed)
+            {
+                // The sender has not sent anything, nor is it dropped. The sender is responsible
+                // for deallocating the channel.
+                Ok(_) => return,
+                Err(actual) => {
+                    state = actual;
+                }
+            }
+        }
+
+        // This receiver was previously polled, and the sender observed the RECEIVING state and is
+        // currently reading the waker to wake us up. Spin until the sender writes its final state
+        // (MESSAGE for Sender::send, or DISCONNECTED for Sender::drop). Because we did not
+        // overwrite UNPARKING, observing MESSAGE or DISCONNECTED guarantees the sender is done
+        // accessing the channel.
+        while state == UNPARKING {
+            hint::spin_loop();
+            state = channel.state().load(Relaxed);
+        }
+
+        // ORDERING: Synchronize with the sender's final Release write of MESSAGE or DISCONNECTED.
+        // This ensures the sender's message write and waker read happen-before we drop any message
+        // and deallocate the channel.
+        fence(Acquire);
+
+        match state {
             // The sender already sent something. We must drop the message, and free the channel.
             MESSAGE => {
-                // SAFETY: The MESSAGE state plus acquire ordering guarantees the sender has
-                // written a message and that it has a happens-before relationship with this drop.
+                // SAFETY: The MESSAGE state plus the acquire fence above guarantees the sender
+                // has written a message and is done using the channel.
                 unsafe { channel.drop_message() };
 
-                // SAFETY: The acquire ordering of the swap above synchronize with the sender's
-                // final write of the state. So we can safely deallocate it.
+                // SAFETY: Happens-before relationship with the sender's final write of the state
+                // is established with the acquire fence above.
                 unsafe { dealloc(self.channel_ptr) };
             }
-            // The sender was already dropped. We are responsible for freeing the channel.
+            // The sender was already dropped, or we already received the message. We are
+            // responsible for freeing the channel.
             DISCONNECTED => {
-                // SAFETY: The acquire ordering of the swap above synchronize with the sender's
-                // final write of the state. So we can safely deallocate it.
-                unsafe { dealloc(self.channel_ptr) };
-            }
-            // This receiver was previously polled. The channel must have been in the RECEIVING
-            // state. But the sender has observed the RECEIVING state and is currently reading the
-            // waker to wake us up. We need to loop here until we observe the MESSAGE or
-            // DISCONNECTED state. We busy loop here since we know the sender is done very soon.
-            UNPARKING => {
-                loop {
-                    hint::spin_loop();
-                    // ORDERING: The state swap above has already synchronized with the write of
-                    // the message. Here we only need to observe the actual state change.
-                    match channel.state().load(Relaxed) {
-                        MESSAGE => {
-                            // SAFETY: The message state plus acquire ordering from the state swap
-                            // at the start of this drop guarantees a message has been written with
-                            // happens-before synchronization
-                            unsafe { channel.drop_message() };
-                            break;
-                        }
-                        DISCONNECTED => break,
-                        UNPARKING => (),
-                        _ => unreachable!(),
-                    }
-                }
-                // ORDERING: We need to synchronize with the sender's final write of the state.
-                // This is a separate fence to allow the load in the busy loop above to use the
-                // faster relaxed ordering.
-                fence(Acquire);
                 // SAFETY: Happens-before relationship with the sender's final write of the state
                 // is established with the acquire fence above.
                 unsafe { dealloc(self.channel_ptr) };
